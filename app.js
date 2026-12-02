@@ -100,12 +100,18 @@ function estadoStockItem(item) {
 }
 
 function normalizarItemPedido(item) {
-  if (item.productoId) return item;
   const catalogo = ITEMS.find(candidato =>
+    (item.productoId && candidato.productoId === item.productoId) ||
     (item.codigo && candidato.codigo === item.codigo && norm(candidato.nombre) === norm(item.nombre)) ||
     (!item.codigo && norm(candidato.nombre) === norm(item.nombre))
   );
-  return catalogo ? { ...item, productoId: catalogo.productoId, packaging: catalogo.packaging } : item;
+  return catalogo ? {
+    ...item,
+    productoId: catalogo.productoId,
+    packaging: catalogo.packaging,
+    // También corrige pedidos viejos: nunca conserva una miniatura de modelo.
+    imagenes: [...(catalogo.imagenes || [])]
+  } : { ...item, imagenes: [] };
 }
 
 // Los precios editados al cargar un pedido nunca se conservan para pedidos
@@ -141,6 +147,11 @@ function construirItems() {
   const codigosCatalogo = new Set();
 
   CATALOGO.forEach(p => {
+    // Esta colección viene del vínculo de cada botón de color. No se usa
+    // `p.imagenes` como alternativa porque puede contener fotos con modelos.
+    const imagenesProducto = Array.isArray(p.imagenesProducto)
+      ? p.imagenesProducto.filter(Boolean)
+      : [];
     let codigo = p.codigo || (matches.matches[String(p.id)] || null);
     if (codigo) {
       codigosCatalogo.add(codigo);
@@ -175,12 +186,12 @@ function construirItems() {
       categoria: p.categoria,
       subcategoria: p.subcategoria,
       colores: p.colores || [],
-      imagenes: p.imagenes || [],
+      imagenes: imagenesProducto,
       packaging: p.packaging || null,
       precio,
       precioOrigen: origen,
       enStock,
-      tieneFoto: (p.imagenes || []).length > 0,
+      tieneFoto: imagenesProducto.length > 0,
       busqueda: norm(`${p.nombre} ${codigo || ""} ${p.subcategoria} ${p.descripcion}`)
     });
   });
