@@ -785,8 +785,13 @@ function cargarScriptExterno(src) {
 
 async function cargarLibreriasPDF() {
   if (libreriasPdfCargadas && window.jspdf && window.jspdf.jsPDF) return;
-  await cargarScriptExterno("https://unpkg.com/jspdf@2.5.2/dist/jspdf.umd.min.js");
-  await cargarScriptExterno("https://unpkg.com/jspdf-autotable@3.8.4/dist/jspdf.plugin.autotable.min.js");
+  try {
+    await cargarScriptExterno("vendor/jspdf.umd.min.js");
+    await cargarScriptExterno("vendor/jspdf.plugin.autotable.min.js");
+  } catch (error) {
+    await cargarScriptExterno("https://unpkg.com/jspdf@2.5.2/dist/jspdf.umd.min.js");
+    await cargarScriptExterno("https://unpkg.com/jspdf-autotable@3.8.4/dist/jspdf.plugin.autotable.min.js");
+  }
   if (!window.jspdf || !window.jspdf.jsPDF) throw new Error("La librería de PDF no quedó disponible.");
   libreriasPdfCargadas = true;
 }
@@ -800,12 +805,93 @@ function blobADataURL(blob) {
   });
 }
 
+function convertirFotoAPngTransparente(blob) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const imagen = new Image();
+    imagen.onload = () => {
+      try {
+        const maxDimension = 700;
+        const escala = Math.min(1, maxDimension / Math.max(imagen.naturalWidth, imagen.naturalHeight));
+        const ancho = Math.max(1, Math.round(imagen.naturalWidth * escala));
+        const alto = Math.max(1, Math.round(imagen.naturalHeight * escala));
+        const canvas = document.createElement("canvas");
+        canvas.width = ancho;
+        canvas.height = alto;
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        ctx.drawImage(imagen, 0, 0, ancho, alto);
+
+        // Quita sólo el fondo claro conectado con los bordes. De esta forma
+        // una prenda blanca conserva sus zonas interiores y su silueta.
+        const datos = ctx.getImageData(0, 0, ancho, alto);
+        const pixeles = datos.data;
+        const visitados = new Uint8Array(ancho * alto);
+        const cola = new Int32Array(ancho * alto);
+        let inicio = 0;
+        let fin = 0;
+        const agregar = indice => {
+          if (visitados[indice]) return;
+          const offset = indice * 4;
+          const r = pixeles[offset];
+          const g = pixeles[offset + 1];
+          const b = pixeles[offset + 2];
+          const maximo = Math.max(r, g, b);
+          const minimo = Math.min(r, g, b);
+          if (pixeles[offset + 3] === 0 || (minimo >= 225 && maximo - minimo <= 12)) {
+            visitados[indice] = 1;
+            cola[fin++] = indice;
+          }
+        };
+
+        for (let x = 0; x < ancho; x++) {
+          agregar(x);
+          agregar((alto - 1) * ancho + x);
+        }
+        for (let y = 1; y < alto - 1; y++) {
+          agregar(y * ancho);
+          agregar(y * ancho + ancho - 1);
+        }
+
+        while (inicio < fin) {
+          const indice = cola[inicio++];
+          const x = indice % ancho;
+          const y = Math.floor(indice / ancho);
+          const offset = indice * 4;
+          pixeles[offset + 3] = 0;
+          if (x > 0) agregar(indice - 1);
+          if (x + 1 < ancho) agregar(indice + 1);
+          if (y > 0) agregar(indice - ancho);
+          if (y + 1 < alto) agregar(indice + ancho);
+        }
+
+        ctx.putImageData(datos, 0, 0);
+        resolve(canvas.toDataURL("image/png"));
+      } catch (error) {
+        reject(error);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    };
+    imagen.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("No se pudo procesar la foto del producto."));
+    };
+    imagen.src = url;
+  });
+}
+
 async function primeraFotoDisponible(imagenes) {
   for (const src of (imagenes || []).filter(Boolean)) {
     try {
       const respuesta = await fetch(src);
       if (!respuesta.ok) continue;
-      return await blobADataURL(await respuesta.blob());
+      const blob = await respuesta.blob();
+      try {
+        return await convertirFotoAPngTransparente(blob);
+      } catch (error) {
+        // Si el navegador no permite usar canvas, conserva la foto original.
+        return await blobADataURL(blob);
+      }
     } catch (e) { /* prueba la siguiente foto */ }
   }
   return null;
@@ -837,88 +923,184 @@ document.getElementById("btn-pdf").addEventListener("click", async () => {
 
   try {
     await cargarLibreriasPDF();
-    const fotos = await Promise.all(pedidoItems.map(it => primeraFotoDisponible(it.imagenes)));
+    const fotos = [];
+    for (const item of pedidoItems) fotos.push(await primeraFotoDisponible(item.imagenes));
     const { jsPDF } = window.jspdf;
     const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+    doc.setProperties({
+      title: `Pedido ${numero || "-"} - ${cliente}`,
+      author: "BYE BYE Indumentaria",
+      subject: "Nota de pedido mayorista"
+    });
 
+    doc.setFillColor(17, 17, 17);
+    doc.roundedRect(12, 10, 186, 27, 3, 3, "F");
+    doc.setTextColor(255, 255, 255);
     doc.setFont("helvetica", "bold");
     doc.setFontSize(18);
-    doc.text("BYE BYE Indumentaria", 12, 15);
+    doc.text("BYE BYE", 19, 22);
     doc.setFont("helvetica", "normal");
-    doc.setFontSize(9);
-    doc.text(`Pedido N° ${numero || "-"}   |   Fecha: ${fecha || "-"}   |   Estado: ${estadoPedido}`, 12, 22);
-    doc.text(`Cliente: ${cliente}   |   Teléfono: ${telefono || "-"}`, 12, 27);
-    doc.text(`Transporte / Dirección: ${transporte || "-"}`, 12, 32);
+    doc.setFontSize(8.5);
+    doc.text("INDUMENTARIA · NOTA DE PEDIDO", 19, 29);
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(8);
+    doc.text("PEDIDO", 190, 18, { align: "right" });
+    doc.setFontSize(15);
+    doc.text(numero || "-", 190, 27, { align: "right" });
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(7.5);
+    doc.text(fecha || "-", 190, 32, { align: "right" });
+
+    doc.setTextColor(25, 25, 25);
+    doc.setFillColor(246, 246, 244);
+    doc.roundedRect(12, 42, 186, 20, 2, 2, "F");
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(7.5);
+    doc.setTextColor(105, 105, 105);
+    doc.text("CLIENTE", 17, 48);
+    doc.text("TELÉFONO", 94, 48);
+    doc.text("ESTADO", 153, 48);
+    doc.setFontSize(9.5);
+    doc.setTextColor(25, 25, 25);
+    doc.text(cliente, 17, 55);
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(8.5);
+    doc.text(telefono || "-", 94, 55);
+    doc.text(estadoPedido, 153, 55);
+    doc.setFontSize(7.5);
+    doc.setTextColor(95, 95, 95);
+    doc.text(`Entrega / transporte: ${transporte || "-"}`, 17, 60);
 
     const cuerpo = pedidoItems.map(it => {
       const unidTot = it.cajas * it.unidadesPorCaja;
       const variante = it.varianteStock ? (it.varianteStock === "SURTIDO" ? "Caja surtida" : it.varianteStock) : "";
-      const detalleExtra = [variante && `Variante: ${variante}`, it.observacion && `Observaciones: ${it.observacion}`].filter(Boolean).join("\n");
-      const detalle = detalleExtra ? `${it.nombre}\n${detalleExtra}` : it.nombre;
-      return ["", it.codigo || "-", detalle, String(it.cajas), String(unidTot), `$${it.precioUnitario.toFixed(2)}`, `$${(unidTot * it.precioUnitario).toFixed(2)}`];
+      const detalleExtra = [variante && `Variante: ${variante}`, it.observacion && `Obs.: ${it.observacion}`].filter(Boolean).join("\n");
+      return ["", it.codigo || "-", detalleExtra, String(it.cajas), String(unidTot), `$${it.precioUnitario.toFixed(2)}`, `$${(unidTot * it.precioUnitario).toFixed(2)}`];
     });
 
     doc.autoTable({
-      startY: 37,
-      head: [["Foto", "Código", "Prenda / color", "Cajas", "Unid.", "Precio", "Subtotal"]],
+      startY: 68,
+      head: [["PRENDA", "CÓDIGO", "PRODUCTO / VARIANTE", "CAJAS", "UNID.", "PRECIO", "SUBTOTAL"]],
       body: cuerpo,
-      margin: { left: 12, right: 12, bottom: 14 },
-      tableWidth: 172,
+      margin: { top: 20, left: 12, right: 12, bottom: 18 },
+      tableWidth: 186,
       theme: "grid",
-      styles: { font: "helvetica", fontSize: 8, cellPadding: 2, valign: "middle", lineColor: [180, 180, 180], lineWidth: 0.15 },
-      headStyles: { fillColor: [22, 20, 18], textColor: [255, 255, 255], fontStyle: "bold" },
+      showHead: "everyPage",
+      rowPageBreak: "avoid",
+      styles: { font: "helvetica", fontSize: 8, cellPadding: 2.2, valign: "middle", textColor: [55, 55, 55], lineColor: [222, 222, 218], lineWidth: 0.12, minCellHeight: 34 },
+      headStyles: { fillColor: [22, 22, 22], textColor: [255, 255, 255], fontStyle: "bold", fontSize: 7, minCellHeight: 9, lineWidth: 0 },
+      alternateRowStyles: { fillColor: [249, 249, 247] },
       columnStyles: {
-        0: { cellWidth: 16, minCellHeight: 16 },
-        1: { cellWidth: 23 },
-        2: { cellWidth: 57 },
-        3: { cellWidth: 14, halign: "center" },
-        4: { cellWidth: 14, halign: "center" },
+        0: { cellWidth: 32 },
+        1: { cellWidth: 20, fontStyle: "bold" },
+        2: { cellWidth: 56 },
+        3: { cellWidth: 13, halign: "center", fontStyle: "bold" },
+        4: { cellWidth: 15, halign: "center" },
         5: { cellWidth: 22, halign: "right" },
-        6: { cellWidth: 26, halign: "right" }
+        6: { cellWidth: 28, halign: "right", fontStyle: "bold" }
+      },
+      didParseCell(data) {
+        if (data.section === "body" && data.column.index === 2) data.cell.text = [""];
       },
       didDrawCell(data) {
-        if (data.section !== "body" || data.column.index !== 0) return;
-        const foto = fotos[data.row.index];
-        if (!foto) return;
-        try {
-          const props = doc.getImageProperties(foto);
-          const max = 12;
-          const escala = Math.min(max / props.width, max / props.height);
-          const ancho = props.width * escala;
-          const alto = props.height * escala;
-          doc.addImage(foto, data.cell.x + (data.cell.width - ancho) / 2, data.cell.y + (data.cell.height - alto) / 2, ancho, alto);
-        } catch (e) { /* el PDF continúa aunque una foto no sea compatible */ }
+        if (data.section !== "body") return;
+        if (data.column.index === 0) {
+          const foto = fotos[data.row.index];
+          if (!foto) return;
+          try {
+            const props = doc.getImageProperties(foto);
+            const maxAncho = 28;
+            const maxAlto = 29;
+            const escala = Math.min(maxAncho / props.width, maxAlto / props.height);
+            const ancho = props.width * escala;
+            const alto = props.height * escala;
+            doc.addImage(foto, data.cell.x + (data.cell.width - ancho) / 2, data.cell.y + (data.cell.height - alto) / 2, ancho, alto);
+          } catch (e) { /* el PDF continúa aunque una foto no sea compatible */ }
+        }
+        if (data.column.index === 2) {
+          const item = pedidoItems[data.row.index];
+          if (!item) return;
+          const anchoTexto = data.cell.width - 5;
+          let cursorY = data.cell.y + 7;
+          doc.setTextColor(20, 20, 20);
+          doc.setFont("helvetica", "bold");
+          doc.setFontSize(9.5);
+          const lineasNombre = doc.splitTextToSize(item.nombre || "Prenda sin nombre", anchoTexto).slice(0, 3);
+          doc.text(lineasNombre, data.cell.x + 2.5, cursorY);
+          cursorY += lineasNombre.length * 4.2 + 1.5;
+          const variante = item.varianteStock ? (item.varianteStock === "SURTIDO" ? "Caja surtida" : item.varianteStock) : "";
+          const detalle = [variante && `Variante: ${variante}`, item.observacion && `Obs.: ${item.observacion}`].filter(Boolean).join("\n");
+          if (detalle) {
+            doc.setTextColor(95, 95, 95);
+            doc.setFont("helvetica", "normal");
+            doc.setFontSize(7.5);
+            const lineasDetalle = doc.splitTextToSize(detalle, anchoTexto);
+            const lineasDisponibles = Math.max(1, Math.floor((data.cell.y + data.cell.height - cursorY - 2) / 3.2));
+            const detalleVisible = lineasDetalle.slice(0, lineasDisponibles);
+            if (lineasDetalle.length > lineasDisponibles) {
+              detalleVisible[detalleVisible.length - 1] = `${detalleVisible[detalleVisible.length - 1].replace(/\.*$/, "")}...`;
+            }
+            doc.text(detalleVisible, data.cell.x + 2.5, cursorY);
+          }
+        }
+      },
+      didDrawPage(data) {
+        if (data.pageNumber <= 1) return;
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(8);
+        doc.setTextColor(25, 25, 25);
+        doc.text("BYE BYE · NOTA DE PEDIDO", 12, 11);
+        doc.setFont("helvetica", "normal");
+        doc.setTextColor(105, 105, 105);
+        doc.text(`Pedido ${numero || "-"} · ${cliente}`, 198, 11, { align: "right" });
+        doc.setDrawColor(215, 215, 210);
+        doc.line(12, 14, 198, 14);
       }
     });
 
     let y = doc.lastAutoTable.finalY + 7;
-    const lineasExtra = 4 + (r.descuentoPct ? 1 : 0) + (r.envio ? 1 : 0);
-    if (y + lineasExtra * 5 > 282) { doc.addPage(); y = 18; }
-    doc.setFontSize(10);
+    const altoResumen = 25 + (r.descuentoPct ? 4 : 0) + (r.envio ? 4 : 0);
+    const lineasObs = doc.splitTextToSize(observaciones || "Sin observaciones.", 176);
+    if (y + altoResumen + 11 + lineasObs.length * 4 > 278) { doc.addPage(); y = 20; }
+
+    doc.setFillColor(246, 246, 244);
+    doc.roundedRect(12, y, 186, altoResumen, 2, 2, "F");
+    doc.setTextColor(90, 90, 90);
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(7.5);
+    doc.text("RESUMEN DEL PEDIDO", 18, y + 7);
+    doc.setFontSize(9);
+    doc.setTextColor(35, 35, 35);
+    doc.text(`${r.totalUnidades} UNIDADES`, 18, y + 15);
+    let resumenY = y + 7;
     doc.setFont("helvetica", "normal");
-    doc.text(`TOTAL UNIDADES: ${r.totalUnidades}`, 12, y);
-    doc.text(`Subtotal: $${r.subtotal.toFixed(2)}`, 198, y, { align: "right" });
-    y += 5;
-    if (r.descuentoPct) { doc.text(`Descuento (${r.descuentoPct}%): -$${r.montoDescuento.toFixed(2)}`, 198, y, { align: "right" }); y += 5; }
-    if (r.envio) { doc.text(`Envío: $${r.envio.toFixed(2)}`, 198, y, { align: "right" }); y += 5; }
+    doc.setFontSize(8);
+    doc.text(`Subtotal  $${r.subtotal.toFixed(2)}`, 190, resumenY, { align: "right" });
+    resumenY += 4.5;
+    if (r.descuentoPct) { doc.text(`Descuento (${r.descuentoPct}%)  -$${r.montoDescuento.toFixed(2)}`, 190, resumenY, { align: "right" }); resumenY += 4.5; }
+    if (r.envio) { doc.text(`Envío  $${r.envio.toFixed(2)}`, 190, resumenY, { align: "right" }); resumenY += 4.5; }
     doc.setFont("helvetica", "bold");
     doc.setFontSize(13);
-    doc.text(`TOTAL: $${r.total.toFixed(2)}`, 198, y, { align: "right" });
-    y += 9;
-    const lineasObs = doc.splitTextToSize(observaciones || "-", 186);
-    if (y + 5 + lineasObs.length * 4 > 282) { doc.addPage(); y = 18; }
+    doc.text(`TOTAL  $${r.total.toFixed(2)}`, 190, y + altoResumen - 6, { align: "right" });
+
+    y += altoResumen + 7;
     doc.setFont("helvetica", "bold");
-    doc.setFontSize(9);
-    doc.text("Observaciones para depósito", 12, y);
-    y += 4;
+    doc.setFontSize(8);
+    doc.setTextColor(45, 45, 45);
+    doc.text("OBSERVACIONES PARA DEPÓSITO", 12, y);
+    y += 5;
     doc.setFont("helvetica", "normal");
+    doc.setFontSize(8.5);
+    doc.setTextColor(75, 75, 75);
     doc.text(lineasObs, 12, y);
 
     const totalPaginas = doc.getNumberOfPages();
     for (let pagina = 1; pagina <= totalPaginas; pagina++) {
       doc.setPage(pagina);
       doc.setFontSize(8);
-      doc.setTextColor(100);
+      doc.setFont("helvetica", "normal");
+      doc.setTextColor(125, 125, 125);
+      doc.text("BYE BYE Indumentaria", 12, 290);
       doc.text(`Página ${pagina} de ${totalPaginas}`, 198, 290, { align: "right" });
     }
     doc.setTextColor(0);
