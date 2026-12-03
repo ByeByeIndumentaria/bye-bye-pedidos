@@ -49,10 +49,162 @@ const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_qtUYoJtLCRi_EUxnZaKjSQ_viHYK4QU
 const supabaseClient = window.supabase
   ? window.supabase.createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY)
   : null;
+
+// Administración de catálogo vive en un proyecto separado del de pedidos.
+// Notas de Pedido lo consulta directamente: así un alta o una modificación de
+// curva queda disponible sin regenerar este archivo ni publicar otra versión.
+const CATALOGO_SUPABASE_URL = "https://fkqiqyorfbihezpjfcru.supabase.co";
+const CATALOGO_SUPABASE_PUBLISHABLE_KEY = "sb_publishable_haY52hw5RgC7nzrJmamkMA_gf4VWmQ1";
+const catalogoSupabaseClient = window.supabase
+  ? window.supabase.createClient(CATALOGO_SUPABASE_URL, CATALOGO_SUPABASE_PUBLISHABLE_KEY)
+  : null;
+const CATALOGO_SITIO_BASE = "https://byebyeindumentaria.github.io/";
+const catalogoCloud = new Map();
+const catalogoVersiones = new Map();
+let catalogoCloudInicializado = false;
+let catalogoCloudActualizando = false;
+let huellaCatalogoCloud = "";
 let baseCompartidaLista = false;
 let inventarioProductos = new Map();
 let inventarioStock = [];
 let inventarioMovimientos = [];
+
+function rutaFotoCatalogo(src) {
+  if (!src || typeof src !== "string") return null;
+  if (/^https:\/\//i.test(src)) return src;
+  if (/^images\/[\w./-]+\.(?:jpe?g|png|webp)(?:\?[^\s]*)?$/i.test(src)) {
+    return new URL(src, CATALOGO_SITIO_BASE).href;
+  }
+  return null;
+}
+
+// Devuelve EXCLUSIVAMENTE las fotos asociadas a botones de color. Las fotos
+// generales de la galería pueden ser de modelo y deliberadamente no se usan
+// como alternativa: si un color no tiene foto de producto, se muestra vacío.
+function fotosProductoVinculadasAColores(producto) {
+  const galeria = producto?.gallery || {};
+  const fuentes = Array.isArray(galeria.sources) ? galeria.sources : [];
+  const porIndice = galeria.colorGalleryIndexByNormalizedColor || {};
+  const mapaAnterior = galeria.colorMap || {};
+  const numeros = Array.isArray(galeria.photoNumbers) ? galeria.photoNumbers : [];
+  const colores = Array.isArray(producto?.colors) ? producto.colors : [];
+  const resultado = [];
+
+  colores.forEach(color => {
+    const colorNormalizado = norm(color);
+    let indice = porIndice[colorNormalizado];
+    if (!Number.isInteger(indice)) {
+      const entrada = Object.entries(mapaAnterior).find(([nombre]) => norm(nombre) === colorNormalizado);
+      if (entrada) {
+        const valor = entrada[1];
+        if (typeof valor === "string" && !/^\d+$/.test(valor)) {
+          const directa = rutaFotoCatalogo(valor);
+          if (directa) resultado.push(directa);
+          return;
+        }
+        const numero = Number(valor);
+        indice = numeros.length ? numeros.indexOf(numero) : numero - 1;
+      }
+    }
+    const foto = Number.isInteger(indice) ? rutaFotoCatalogo(fuentes[indice]) : null;
+    if (foto) resultado.push(foto);
+  });
+
+  return [...new Set(resultado)];
+}
+
+function normalizarProductoAdministracion(fila, catalogoAnterior) {
+  const payload = fila?.payload;
+  if (!payload?.name || payload.isHidden === true) return null;
+  const anterior = catalogoAnterior.get(Number(fila.id)) || {};
+  const packaging = payload.packaging ? {
+    ...payload.packaging,
+    porColor: payload.packingType === "single-color" || payload.packaging.porColor === true
+  } : null;
+  if (packaging && !Number(packaging.totalPieces)) {
+    packaging.totalPieces = (packaging.rows || []).reduce((total, row) =>
+      total + Object.values(row.sizePieces || {}).reduce((suma, cantidad) => suma + Number(cantidad || 0), 0), 0);
+  }
+  return {
+    id: Number(fila.id),
+    codigo: payload.orderNumber || anterior.codigo || null,
+    nombre: payload.name,
+    categoria: payload.category || "",
+    subcategoria: payload.subcategory || "",
+    descripcion: payload.description || "",
+    colores: Array.isArray(payload.colors) ? payload.colors : [],
+    talles: Array.isArray(payload.sizes) ? payload.sizes : [],
+    imagenesProducto: fotosProductoVinculadasAColores(payload),
+    packaging,
+    enStock: payload.inStock !== false,
+    precioReferencia: anterior.precioReferencia || null
+  };
+}
+
+function aplicarCatalogoAdministracion() {
+  const anterior = new Map(CATALOGO.map(producto => [Number(producto.id), producto]));
+  const productos = [...catalogoCloud.values()]
+    .map(fila => normalizarProductoAdministracion(fila, anterior))
+    .filter(Boolean)
+    .sort((a, b) => a.id - b.id);
+  if (!productos.length) return;
+
+  // Se muta el arreglo existente porque está declarado en el HTML publicado.
+  CATALOGO.splice(0, CATALOGO.length, ...productos);
+  construirItems();
+  pedidoItems = pedidoItems.map(normalizarItemPedido);
+  if (itemSeleccionado) {
+    const actualizado = ITEMS.find(item => item.productoId === itemSeleccionado.productoId);
+    if (actualizado) itemSeleccionado = { ...actualizado, varianteStock: itemSeleccionado.varianteStock };
+    else limpiarSeleccion();
+  }
+  resultadosActuales = buscarItems(elBuscador.value, 25);
+  renderResultados();
+  renderTablaPedido();
+  actualizarBarraEstado();
+}
+
+async function cargarFilasCatalogo(ids = null) {
+  let consulta = catalogoSupabaseClient.from("catalog_products").select("id,version,payload").order("id");
+  if (Array.isArray(ids)) consulta = consulta.in("id", ids);
+  const { data, error } = await consulta;
+  if (error) throw error;
+  return data || [];
+}
+
+async function actualizarCatalogoDesdeAdministracion({ forzar = false } = {}) {
+  if (!catalogoSupabaseClient || catalogoCloudActualizando || document.hidden) return;
+  catalogoCloudActualizando = true;
+  try {
+    const { data: metadata, error } = await catalogoSupabaseClient
+      .from("catalog_products")
+      .select("id,version")
+      .order("id");
+    if (error) throw error;
+    const huella = JSON.stringify((metadata || []).map(fila => [Number(fila.id), fila.version]));
+    if (!forzar && catalogoCloudInicializado && huella === huellaCatalogoCloud) return;
+
+    const idsActuales = new Set((metadata || []).map(fila => Number(fila.id)));
+    for (const id of catalogoCloud.keys()) if (!idsActuales.has(id)) catalogoCloud.delete(id);
+    const cambiados = catalogoCloudInicializado
+      ? (metadata || []).filter(fila => catalogoVersiones.get(Number(fila.id)) !== fila.version).map(fila => Number(fila.id))
+      : null;
+    const filas = cambiados === null
+      ? await cargarFilasCatalogo()
+      : cambiados.length ? await cargarFilasCatalogo(cambiados) : [];
+    filas.forEach(fila => catalogoCloud.set(Number(fila.id), fila));
+    (metadata || []).forEach(fila => catalogoVersiones.set(Number(fila.id), fila.version));
+    huellaCatalogoCloud = huella;
+    catalogoCloudInicializado = true;
+    aplicarCatalogoAdministracion();
+    const estado = document.getElementById("estado-base");
+    if (estado && baseCompartidaLista) estado.textContent = "Pedidos y catálogo sincronizados";
+  } catch (error) {
+    console.warn("Se conserva la última versión disponible del catálogo.", error);
+  } finally {
+    catalogoCloudActualizando = false;
+  }
+}
 
 function filasStockProducto(productId) {
   return inventarioStock.filter(fila => fila.product_id === productId);
@@ -105,13 +257,23 @@ function normalizarItemPedido(item) {
     (item.codigo && candidato.codigo === item.codigo && norm(candidato.nombre) === norm(item.nombre)) ||
     (!item.codigo && norm(candidato.nombre) === norm(item.nombre))
   );
-  return catalogo ? {
+  if (!catalogo) return { ...item, imagenes: [] };
+  const packaging = catalogo.packaging;
+  const variante = item.varianteStock;
+  const filaVariante = variante && !["TOTAL", "SURTIDO"].includes(variante)
+    ? (packaging?.rows || []).find(fila => norm(fila.color) === norm(variante))
+    : null;
+  const unidadesCurva = filaVariante
+    ? Object.values(filaVariante.sizePieces || {}).reduce((suma, cantidad) => suma + Number(cantidad || 0), 0)
+    : Number(packaging?.totalPieces || 0);
+  return {
     ...item,
     productoId: catalogo.productoId,
-    packaging: catalogo.packaging,
+    packaging,
+    unidadesPorCaja: unidadesCurva > 0 ? unidadesCurva : item.unidadesPorCaja,
     // También corrige pedidos viejos: nunca conserva una miniatura de modelo.
     imagenes: [...(catalogo.imagenes || [])]
-  } : { ...item, imagenes: [] };
+  };
 }
 
 // Los precios editados al cargar un pedido nunca se conservan para pedidos
@@ -392,7 +554,7 @@ function seleccionarItem(it) {
   const foto = document.getElementById("preview-foto");
   foto.innerHTML = construirImgConFallback(
     it.imagenes,
-    `style="width:100%;height:100%;object-fit:cover"`,
+    `style="width:100%;height:100%;object-fit:contain"`,
     `<span class="sin">Sin imagen</span>`
   );
 
@@ -822,7 +984,8 @@ function convertirFotoAPngTransparente(blob) {
     const imagen = new Image();
     imagen.onload = () => {
       try {
-        const maxDimension = 700;
+        // Resolución suficiente para la nueva columna de foto grande del PDF.
+        const maxDimension = 1200;
         const escala = Math.min(1, maxDimension / Math.max(imagen.naturalWidth, imagen.naturalHeight));
         const ancho = Math.max(1, Math.round(imagen.naturalWidth * escala));
         const alto = Math.max(1, Math.round(imagen.naturalHeight * escala));
@@ -998,15 +1161,15 @@ document.getElementById("btn-pdf").addEventListener("click", async () => {
       theme: "grid",
       showHead: "everyPage",
       rowPageBreak: "avoid",
-      styles: { font: "helvetica", fontSize: 8, cellPadding: 2.2, valign: "middle", textColor: [55, 55, 55], lineColor: [222, 222, 218], lineWidth: 0.12, minCellHeight: 34 },
+      styles: { font: "helvetica", fontSize: 8, cellPadding: 2.2, valign: "middle", textColor: [55, 55, 55], lineColor: [222, 222, 218], lineWidth: 0.12, minCellHeight: 50 },
       headStyles: { fillColor: [22, 22, 22], textColor: [255, 255, 255], fontStyle: "bold", fontSize: 7, minCellHeight: 9, lineWidth: 0 },
       alternateRowStyles: { fillColor: [249, 249, 247] },
       columnStyles: {
-        0: { cellWidth: 32 },
-        1: { cellWidth: 20, fontStyle: "bold" },
-        2: { cellWidth: 56 },
-        3: { cellWidth: 13, halign: "center", fontStyle: "bold" },
-        4: { cellWidth: 15, halign: "center" },
+        0: { cellWidth: 48 },
+        1: { cellWidth: 18, fontStyle: "bold" },
+        2: { cellWidth: 44 },
+        3: { cellWidth: 12, halign: "center", fontStyle: "bold" },
+        4: { cellWidth: 14, halign: "center" },
         5: { cellWidth: 22, halign: "right" },
         6: { cellWidth: 28, halign: "right", fontStyle: "bold" }
       },
@@ -1017,11 +1180,23 @@ document.getElementById("btn-pdf").addEventListener("click", async () => {
         if (data.section !== "body") return;
         if (data.column.index === 0) {
           const foto = fotos[data.row.index];
-          if (!foto) return;
+          // Fondo gris muy claro y borde sutil: la imagen sigue siendo PNG
+          // transparente, pero una prenda blanca nunca desaparece sobre la hoja.
+          doc.setFillColor(241, 242, 240);
+          doc.setDrawColor(207, 209, 204);
+          doc.setLineWidth(0.25);
+          doc.roundedRect(data.cell.x + 2, data.cell.y + 2, data.cell.width - 4, data.cell.height - 4, 1.5, 1.5, "FD");
+          if (!foto) {
+            doc.setTextColor(145, 145, 140);
+            doc.setFont("helvetica", "normal");
+            doc.setFontSize(7);
+            doc.text("SIN FOTO DE PRODUCTO", data.cell.x + data.cell.width / 2, data.cell.y + data.cell.height / 2, { align: "center" });
+            return;
+          }
           try {
             const props = doc.getImageProperties(foto);
-            const maxAncho = 28;
-            const maxAlto = 29;
+            const maxAncho = 43;
+            const maxAlto = 45;
             const escala = Math.min(maxAncho / props.width, maxAlto / props.height);
             const ancho = props.width * escala;
             const alto = props.height * escala;
@@ -1403,12 +1578,24 @@ document.getElementById("btn-reset").addEventListener("click", () => {
 });
 
 function actualizarBarraEstado() {
-  const conFoto = CATALOGO.filter(p => (p.imagenes || []).length > 0).length;
+  const conFoto = CATALOGO.filter(p => (p.imagenesProducto || []).length > 0).length;
   const conCodigo = CATALOGO.filter(p => p.codigo).length;
   const totalArticulosPrecio = Object.keys({ ...PRECIOS_BASE_MAP, ...preciosImportados }).length;
   document.getElementById("barra-estado").textContent =
-    `Catálogo: ${CATALOGO.length} productos (${conFoto} con foto, ${conCodigo} con código) · ` +
+    `Catálogo automático: ${CATALOGO.length} productos (${conFoto} con foto de producto, ${conCodigo} con código) · ` +
     `Precios cargados: ${totalArticulosPrecio} códigos`;
+}
+
+function aplicarEstilosFotosProducto() {
+  const style = document.createElement("style");
+  style.id = "fotos-producto-pedidos";
+  style.textContent = `
+    .preview .foto{width:124px!important;height:124px!important;background:#f1f2f0!important;padding:4px}
+    .preview .foto img{object-fit:contain!important}
+    table#tabla-pedido img.miniatura{width:78px!important;height:78px!important;object-fit:contain!important;background:#f1f2f0!important;padding:3px;box-sizing:border-box}
+    table#tabla-pedido .miniatura-vacia{width:78px!important;height:78px!important}
+  `;
+  document.head.appendChild(style);
 }
 
 /* ==========================================================================
@@ -1552,9 +1739,16 @@ window.addEventListener("beforeunload", event => {
   event.returnValue = "";
 });
 
+aplicarEstilosFotosProducto();
 construirItems();
 renderTablaPedido();
 actualizarBarraEstado();
 actualizarEstiloEstado();
 renderHistorialPedidos();
 iniciarBaseCompartida();
+actualizarCatalogoDesdeAdministracion({ forzar: true });
+setInterval(() => actualizarCatalogoDesdeAdministracion(), 15000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) actualizarCatalogoDesdeAdministracion();
+});
+window.addEventListener("online", () => actualizarCatalogoDesdeAdministracion({ forzar: true }));
