@@ -78,6 +78,19 @@ function rutaFotoCatalogo(src) {
   return null;
 }
 
+function prioridadColorFotoPedido(color) {
+  const normalizado = norm(color);
+  const partes = normalizado.split(/[\/+,&-]+/).map(parte => parte.trim()).filter(Boolean);
+  const oscuros = ["negro", "black", "marino", "navy", "chocolate", "marron", "cafe", "petroleo", "bordo", "oliva", "militar", "azul oscuro", "gris oscuro", "verde oscuro"];
+  if (oscuros.some(tono => normalizado.includes(tono))) return 0;
+  const blancos = new Set(["blanco", "white", "off white", "offwhite", "blanco roto", "crudo", "marfil", "tiza"]);
+  if (partes.length && partes.every(parte => blancos.has(parte))) return 4;
+  const claros = ["beige", "arena", "celeste", "amarillo", "champagne", "avena", "manteca", "natural", "rosa palido", "gris claro"];
+  if (claros.some(tono => normalizado.includes(tono))) return 3;
+  if (normalizado.includes("melange") || normalizado.includes("pastel") || normalizado.includes("claro")) return 2;
+  return 1;
+}
+
 // Devuelve EXCLUSIVAMENTE las fotos asociadas a botones de color. Las fotos
 // generales de la galería pueden ser de modelo y deliberadamente no se usan
 // como alternativa: si un color no tiene foto de producto, se muestra vacío.
@@ -87,10 +100,12 @@ function fotosProductoVinculadasAColores(producto) {
   const porIndice = galeria.colorGalleryIndexByNormalizedColor || {};
   const mapaAnterior = galeria.colorMap || {};
   const numeros = Array.isArray(galeria.photoNumbers) ? galeria.photoNumbers : [];
-  const colores = Array.isArray(producto?.colors) ? producto.colors : [];
+  const colores = (Array.isArray(producto?.colors) ? producto.colors : [])
+    .map((color, indice) => ({ color, indice, prioridad: prioridadColorFotoPedido(color) }))
+    .sort((a, b) => a.prioridad - b.prioridad || a.indice - b.indice);
   const resultado = [];
 
-  colores.forEach(color => {
+  colores.forEach(({ color, prioridad }) => {
     const colorNormalizado = norm(color);
     let indice = porIndice[colorNormalizado];
     if (!Number.isInteger(indice)) {
@@ -99,7 +114,7 @@ function fotosProductoVinculadasAColores(producto) {
         const valor = entrada[1];
         if (typeof valor === "string" && !/^\d+$/.test(valor)) {
           const directa = rutaFotoCatalogo(valor);
-          if (directa) resultado.push(directa);
+          if (directa) resultado.push({ src: directa, prioridad });
           return;
         }
         const numero = Number(valor);
@@ -107,10 +122,11 @@ function fotosProductoVinculadasAColores(producto) {
       }
     }
     const foto = Number.isInteger(indice) ? rutaFotoCatalogo(fuentes[indice]) : null;
-    if (foto) resultado.push(foto);
+    if (foto) resultado.push({ src: foto, prioridad });
   });
 
-  return [...new Set(resultado)];
+  const sinBlanco = resultado.filter(foto => foto.prioridad < 4);
+  return [...new Set((sinBlanco.length ? sinBlanco : resultado).map(foto => foto.src))];
 }
 
 function normalizarProductoAdministracion(fila, catalogoAnterior) {
@@ -477,8 +493,93 @@ function construirImgConFallback(imagenes, atributosImg, placeholderHtml) {
   if (!lista.length) return placeholderHtml;
   const listaAttr = encodeURIComponent(JSON.stringify(lista));
   const placeholderAttr = encodeURIComponent(placeholderHtml);
-  return `<img ${atributosImg} data-fotos="${listaAttr}" data-idx="0" data-placeholder="${placeholderAttr}" src="${lista[0]}" onerror="manejarErrorImagen(this)">`;
+  return `<img ${atributosImg} data-fotos="${listaAttr}" data-idx="0" data-placeholder="${placeholderAttr}" data-foto-pendiente="1" alt="" onerror="manejarErrorImagen(this)">`;
 }
+
+// Segunda barrera global: además del vínculo color→foto, se inspeccionan los
+// píxeles. Esto cubre vínculos mal cargados (por ejemplo una imagen blanca
+// asociada por error a "Negro") y se aplica a selector, pedido y PDF.
+const PUNTAJE_FOTO_PEDIDO_CACHE = new Map();
+
+async function puntajeFotoNoBlanca(src) {
+  if (PUNTAJE_FOTO_PEDIDO_CACHE.has(src)) return PUNTAJE_FOTO_PEDIDO_CACHE.get(src);
+  const promesa = (async () => {
+    try {
+      const respuesta = await fetch(src, { cache: "force-cache" });
+      if (!respuesta.ok) return null;
+      const bitmap = await createImageBitmap(await respuesta.blob());
+      const lado = 64;
+      const canvas = document.createElement("canvas");
+      canvas.width = lado;
+      canvas.height = lado;
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      const escala = Math.min(lado / bitmap.width, lado / bitmap.height);
+      const ancho = bitmap.width * escala;
+      const alto = bitmap.height * escala;
+      ctx.drawImage(bitmap, (lado - ancho) / 2, (lado - alto) / 2, ancho, alto);
+      if (bitmap.close) bitmap.close();
+      const pixeles = ctx.getImageData(0, 0, lado, lado).data;
+      let oscuros = 0;
+      for (let i = 0; i < pixeles.length; i += 4) {
+        if (pixeles[i + 3] < 32) continue;
+        const luz = 0.2126 * pixeles[i] + 0.7152 * pixeles[i + 1] + 0.0722 * pixeles[i + 2];
+        if (luz < 220) oscuros += 1;
+        if (luz < 180) oscuros += 2;
+        if (luz < 130) oscuros += 3;
+      }
+      return oscuros / (lado * lado);
+    } catch (error) {
+      return null;
+    }
+  })();
+  PUNTAJE_FOTO_PEDIDO_CACHE.set(src, promesa);
+  return promesa;
+}
+
+async function priorizarFotosPorContenido(imagenes) {
+  const lista = [...new Set((imagenes || []).filter(Boolean))];
+  if (lista.length < 2 || typeof createImageBitmap !== "function") return lista;
+  const puntajes = await Promise.all(lista.map(puntajeFotoNoBlanca));
+  const evaluadas = lista.map((src, indice) => ({ src, indice, puntaje: puntajes[indice] }));
+  const noBlancas = evaluadas.filter(foto => foto.puntaje != null && foto.puntaje >= 0.12);
+  return (noBlancas.length ? noBlancas : evaluadas)
+    .sort((a, b) => {
+      if (a.puntaje == null && b.puntaje == null) return a.indice - b.indice;
+      if (a.puntaje == null) return 1;
+      if (b.puntaje == null) return -1;
+      return b.puntaje - a.puntaje || a.indice - b.indice;
+    })
+    .map(foto => foto.src);
+}
+
+async function hidratarFotoPedido(img) {
+  if (!img?.dataset?.fotoPendiente || img.dataset.fotoCargando) return;
+  img.dataset.fotoCargando = "1";
+  let lista = [];
+  try { lista = JSON.parse(decodeURIComponent(img.dataset.fotos || "[]")); } catch (error) { lista = []; }
+  lista = await priorizarFotosPorContenido(lista);
+  if (!img.isConnected) return;
+  if (!lista.length) {
+    manejarErrorImagen(img);
+    return;
+  }
+  img.dataset.fotos = encodeURIComponent(JSON.stringify(lista));
+  img.dataset.idx = "0";
+  delete img.dataset.fotoPendiente;
+  delete img.dataset.fotoCargando;
+  img.src = lista[0];
+}
+
+function hidratarFotosPedidoEn(nodo) {
+  if (nodo?.matches?.("img[data-foto-pendiente]")) hidratarFotoPedido(nodo);
+  nodo?.querySelectorAll?.("img[data-foto-pendiente]").forEach(hidratarFotoPedido);
+}
+
+const observadorFotosPedido = new MutationObserver(cambios => {
+  cambios.forEach(cambio => cambio.addedNodes.forEach(hidratarFotosPedidoEn));
+});
+observadorFotosPedido.observe(document.documentElement, { childList: true, subtree: true });
+hidratarFotosPedidoEn(document);
 
 // Se llama sola cuando una foto no carga: prueba la siguiente de la lista;
 // si ya no quedan más, muestra el placeholder correspondiente.
@@ -1055,7 +1156,8 @@ function convertirFotoAPngTransparente(blob) {
 }
 
 async function primeraFotoDisponible(imagenes) {
-  for (const src of (imagenes || []).filter(Boolean)) {
+  const fotosPriorizadas = await priorizarFotosPorContenido(imagenes);
+  for (const src of fotosPriorizadas) {
     try {
       const respuesta = await fetch(src);
       if (!respuesta.ok) continue;
