@@ -285,6 +285,10 @@ function normalizarItemPedido(item) {
   return {
     ...item,
     productoId: catalogo.productoId,
+    descripcion: catalogo.descripcion || item.descripcion || "",
+    categoria: catalogo.categoria || item.categoria || "",
+    subcategoria: catalogo.subcategoria || item.subcategoria || "",
+    colores: [...(catalogo.colores || item.colores || [])],
     packaging,
     unidadesPorCaja: unidadesCurva > 0 ? unidadesCurva : item.unidadesPorCaja,
     // También corrige pedidos viejos: nunca conserva una miniatura de modelo.
@@ -892,6 +896,10 @@ function agregarItemAlPedido() {
     productoId: itemSeleccionado.productoId,
     codigo: itemSeleccionado.codigo,
     nombre: itemSeleccionado.nombre,
+    descripcion: itemSeleccionado.descripcion || "",
+    categoria: itemSeleccionado.categoria || "",
+    subcategoria: itemSeleccionado.subcategoria || "",
+    colores: [...(itemSeleccionado.colores || [])],
     imagenes: itemSeleccionado.imagenes,
     enStock: itemSeleccionado.enStock,
     packaging: itemSeleccionado.packaging,
@@ -1179,6 +1187,15 @@ function nombreArchivoSeguro(texto) {
     .replace(/^-+|-+$/g, "") || "pedido";
 }
 
+function descripcionBrevePedido(item) {
+  const descripcion = String(item?.descripcion || "").trim();
+  if (descripcion) return descripcion;
+  const clasificacion = [item?.subcategoria, item?.categoria]
+    .map(valor => String(valor || "").trim())
+    .filter((valor, indice, lista) => valor && lista.findIndex(otro => norm(otro) === norm(valor)) === indice);
+  return clasificacion.join(" · ") || "Producto del catálogo";
+}
+
 document.getElementById("btn-pdf").addEventListener("click", async () => {
   if (!pedidoItems.length) { alert("Agregá al menos un producto antes de generar el PDF."); return; }
   const cliente = document.getElementById("f-cliente").value.trim();
@@ -1202,7 +1219,14 @@ document.getElementById("btn-pdf").addEventListener("click", async () => {
     const fotos = [];
     for (const item of pedidoItems) fotos.push(await primeraFotoDisponible(item.imagenes));
     const { jsPDF } = window.jspdf;
-    const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+    // A4 horizontal permite conservar fotos grandes y separar los datos en
+    // columnas legibles, aun cuando el pedido tenga descripciones y colores largos.
+    const doc = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
+    const anchoPagina = doc.internal.pageSize.getWidth();
+    const altoPagina = doc.internal.pageSize.getHeight();
+    const margen = 12;
+    const anchoContenido = anchoPagina - margen * 2;
+    const bordeDerecho = anchoPagina - margen;
     doc.setProperties({
       title: `Pedido ${numero || "-"} - ${cliente}`,
       author: "BYE BYE Indumentaria",
@@ -1210,7 +1234,7 @@ document.getElementById("btn-pdf").addEventListener("click", async () => {
     });
 
     doc.setFillColor(17, 17, 17);
-    doc.roundedRect(12, 10, 186, 27, 3, 3, "F");
+    doc.roundedRect(margen, 10, anchoContenido, 27, 3, 3, "F");
     doc.setTextColor(255, 255, 255);
     doc.setFont("helvetica", "bold");
     doc.setFontSize(18);
@@ -1220,60 +1244,64 @@ document.getElementById("btn-pdf").addEventListener("click", async () => {
     doc.text("INDUMENTARIA · NOTA DE PEDIDO", 19, 29);
     doc.setFont("helvetica", "bold");
     doc.setFontSize(8);
-    doc.text("PEDIDO", 190, 18, { align: "right" });
+    doc.text("PEDIDO", anchoPagina - 20, 18, { align: "right" });
     doc.setFontSize(15);
-    doc.text(numero || "-", 190, 27, { align: "right" });
+    doc.text(numero || "-", anchoPagina - 20, 27, { align: "right" });
     doc.setFont("helvetica", "normal");
     doc.setFontSize(7.5);
-    doc.text(fecha || "-", 190, 32, { align: "right" });
+    doc.text(fecha || "-", anchoPagina - 20, 32, { align: "right" });
 
     doc.setTextColor(25, 25, 25);
     doc.setFillColor(246, 246, 244);
-    doc.roundedRect(12, 42, 186, 20, 2, 2, "F");
+    doc.roundedRect(margen, 42, anchoContenido, 20, 2, 2, "F");
     doc.setFont("helvetica", "bold");
     doc.setFontSize(7.5);
     doc.setTextColor(105, 105, 105);
     doc.text("CLIENTE", 17, 48);
-    doc.text("TELÉFONO", 94, 48);
-    doc.text("ESTADO", 153, 48);
+    doc.text("TELÉFONO", 145, 48);
+    doc.text("ESTADO", 238, 48);
     doc.setFontSize(9.5);
     doc.setTextColor(25, 25, 25);
     doc.text(cliente, 17, 55);
     doc.setFont("helvetica", "normal");
     doc.setFontSize(8.5);
-    doc.text(telefono || "-", 94, 55);
-    doc.text(estadoPedido, 153, 55);
+    doc.text(telefono || "-", 145, 55);
+    doc.text(estadoPedido, 238, 55);
     doc.setFontSize(7.5);
     doc.setTextColor(95, 95, 95);
     doc.text(`Entrega / transporte: ${transporte || "-"}`, 17, 60);
 
     const cuerpo = pedidoItems.map(it => {
       const unidTot = it.cajas * it.unidadesPorCaja;
-      const variante = it.varianteStock ? (it.varianteStock === "SURTIDO" ? "Caja surtida" : it.varianteStock) : "";
-      const detalleExtra = [variante && `Variante: ${variante}`, it.observacion && `Obs.: ${it.observacion}`].filter(Boolean).join("\n");
-      return ["", it.codigo || "-", detalleExtra, String(it.cajas), String(unidTot), `$${it.precioUnitario.toFixed(2)}`, `$${(unidTot * it.precioUnitario).toFixed(2)}`];
+      const colorElegido = it.varianteStock && !["TOTAL", "SURTIDO"].includes(it.varianteStock) ? it.varianteStock : "";
+      const colores = colorElegido || (it.colores || []).join(", ") || "-";
+      const coloresYObservacion = [colores, it.observacion && `Obs.: ${it.observacion}`].filter(Boolean).join("\n");
+      const tipoCaja = !it.packaging ? "-" : (colorElegido || it.packaging.porColor ? "Caja por color" : "Caja surtida");
+      return ["", it.codigo || "-", "", coloresYObservacion, tipoCaja, String(it.cajas), String(unidTot), `$${it.precioUnitario.toFixed(2)}`, `$${(unidTot * it.precioUnitario).toFixed(2)}`];
     });
 
     doc.autoTable({
       startY: 68,
-      head: [["PRENDA", "CÓDIGO", "PRODUCTO / VARIANTE", "CAJAS", "UNID.", "PRECIO", "SUBTOTAL"]],
+      head: [["PRENDA", "CÓDIGO", "PRODUCTO", "COLORES", "TIPO DE CAJA", "CAJAS", "UNID.", "PRECIO", "SUBTOTAL"]],
       body: cuerpo,
       margin: { top: 20, left: 12, right: 12, bottom: 18 },
-      tableWidth: 186,
+      tableWidth: anchoContenido,
       theme: "grid",
       showHead: "everyPage",
       rowPageBreak: "avoid",
-      styles: { font: "helvetica", fontSize: 8, cellPadding: 2.2, valign: "middle", textColor: [55, 55, 55], lineColor: [222, 222, 218], lineWidth: 0.12, minCellHeight: 50 },
+      styles: { font: "helvetica", fontSize: 8, cellPadding: 2, valign: "middle", overflow: "linebreak", textColor: [55, 55, 55], lineColor: [222, 222, 218], lineWidth: 0.12, minCellHeight: 50 },
       headStyles: { fillColor: [22, 22, 22], textColor: [255, 255, 255], fontStyle: "bold", fontSize: 7, minCellHeight: 9, lineWidth: 0 },
       alternateRowStyles: { fillColor: [249, 249, 247] },
       columnStyles: {
-        0: { cellWidth: 48 },
-        1: { cellWidth: 18, fontStyle: "bold" },
-        2: { cellWidth: 44 },
-        3: { cellWidth: 12, halign: "center", fontStyle: "bold" },
-        4: { cellWidth: 14, halign: "center" },
-        5: { cellWidth: 22, halign: "right" },
-        6: { cellWidth: 28, halign: "right", fontStyle: "bold" }
+        0: { cellWidth: 52 },
+        1: { cellWidth: 20, fontStyle: "bold" },
+        2: { cellWidth: 52 },
+        3: { cellWidth: 40 },
+        4: { cellWidth: 28, halign: "center" },
+        5: { cellWidth: 14, halign: "center", fontStyle: "bold" },
+        6: { cellWidth: 14, halign: "center" },
+        7: { cellWidth: 23, halign: "right" },
+        8: { cellWidth: 30, halign: "right", fontStyle: "bold" }
       },
       didParseCell(data) {
         if (data.section === "body" && data.column.index === 2) data.cell.text = [""];
@@ -1282,12 +1310,6 @@ document.getElementById("btn-pdf").addEventListener("click", async () => {
         if (data.section !== "body") return;
         if (data.column.index === 0) {
           const foto = fotos[data.row.index];
-          // Fondo gris muy claro y borde sutil: la imagen sigue siendo PNG
-          // transparente, pero una prenda blanca nunca desaparece sobre la hoja.
-          doc.setFillColor(241, 242, 240);
-          doc.setDrawColor(207, 209, 204);
-          doc.setLineWidth(0.25);
-          doc.roundedRect(data.cell.x + 2, data.cell.y + 2, data.cell.width - 4, data.cell.height - 4, 1.5, 1.5, "FD");
           if (!foto) {
             doc.setTextColor(145, 145, 140);
             doc.setFont("helvetica", "normal");
@@ -1297,8 +1319,8 @@ document.getElementById("btn-pdf").addEventListener("click", async () => {
           }
           try {
             const props = doc.getImageProperties(foto);
-            const maxAncho = 43;
-            const maxAlto = 45;
+            const maxAncho = 48;
+            const maxAlto = 46;
             const escala = Math.min(maxAncho / props.width, maxAlto / props.height);
             const ancho = props.width * escala;
             const alto = props.height * escala;
@@ -1316,13 +1338,12 @@ document.getElementById("btn-pdf").addEventListener("click", async () => {
           const lineasNombre = doc.splitTextToSize(item.nombre || "Prenda sin nombre", anchoTexto).slice(0, 3);
           doc.text(lineasNombre, data.cell.x + 2.5, cursorY);
           cursorY += lineasNombre.length * 4.2 + 1.5;
-          const variante = item.varianteStock ? (item.varianteStock === "SURTIDO" ? "Caja surtida" : item.varianteStock) : "";
-          const detalle = [variante && `Variante: ${variante}`, item.observacion && `Obs.: ${item.observacion}`].filter(Boolean).join("\n");
-          if (detalle) {
+          const descripcion = descripcionBrevePedido(item);
+          if (descripcion) {
             doc.setTextColor(95, 95, 95);
             doc.setFont("helvetica", "normal");
             doc.setFontSize(7.5);
-            const lineasDetalle = doc.splitTextToSize(detalle, anchoTexto);
+            const lineasDetalle = doc.splitTextToSize(descripcion, anchoTexto);
             const lineasDisponibles = Math.max(1, Math.floor((data.cell.y + data.cell.height - cursorY - 2) / 3.2));
             const detalleVisible = lineasDetalle.slice(0, lineasDisponibles);
             if (lineasDetalle.length > lineasDisponibles) {
@@ -1340,19 +1361,19 @@ document.getElementById("btn-pdf").addEventListener("click", async () => {
         doc.text("BYE BYE · NOTA DE PEDIDO", 12, 11);
         doc.setFont("helvetica", "normal");
         doc.setTextColor(105, 105, 105);
-        doc.text(`Pedido ${numero || "-"} · ${cliente}`, 198, 11, { align: "right" });
+        doc.text(`Pedido ${numero || "-"} · ${cliente}`, bordeDerecho, 11, { align: "right" });
         doc.setDrawColor(215, 215, 210);
-        doc.line(12, 14, 198, 14);
+        doc.line(margen, 14, bordeDerecho, 14);
       }
     });
 
     let y = doc.lastAutoTable.finalY + 7;
     const altoResumen = 25 + (r.descuentoPct ? 4 : 0) + (r.envio ? 4 : 0);
-    const lineasObs = doc.splitTextToSize(observaciones || "Sin observaciones.", 176);
-    if (y + altoResumen + 11 + lineasObs.length * 4 > 278) { doc.addPage(); y = 20; }
+    const lineasObs = doc.splitTextToSize(observaciones || "Sin observaciones.", anchoContenido - 10);
+    if (y + altoResumen + 11 + lineasObs.length * 4 > altoPagina - 19) { doc.addPage(); y = 20; }
 
     doc.setFillColor(246, 246, 244);
-    doc.roundedRect(12, y, 186, altoResumen, 2, 2, "F");
+    doc.roundedRect(margen, y, anchoContenido, altoResumen, 2, 2, "F");
     doc.setTextColor(90, 90, 90);
     doc.setFont("helvetica", "bold");
     doc.setFontSize(7.5);
@@ -1363,13 +1384,13 @@ document.getElementById("btn-pdf").addEventListener("click", async () => {
     let resumenY = y + 7;
     doc.setFont("helvetica", "normal");
     doc.setFontSize(8);
-    doc.text(`Subtotal  $${r.subtotal.toFixed(2)}`, 190, resumenY, { align: "right" });
+    doc.text(`Subtotal  $${r.subtotal.toFixed(2)}`, anchoPagina - 20, resumenY, { align: "right" });
     resumenY += 4.5;
-    if (r.descuentoPct) { doc.text(`Descuento (${r.descuentoPct}%)  -$${r.montoDescuento.toFixed(2)}`, 190, resumenY, { align: "right" }); resumenY += 4.5; }
-    if (r.envio) { doc.text(`Envío  $${r.envio.toFixed(2)}`, 190, resumenY, { align: "right" }); resumenY += 4.5; }
+    if (r.descuentoPct) { doc.text(`Descuento (${r.descuentoPct}%)  -$${r.montoDescuento.toFixed(2)}`, anchoPagina - 20, resumenY, { align: "right" }); resumenY += 4.5; }
+    if (r.envio) { doc.text(`Envío  $${r.envio.toFixed(2)}`, anchoPagina - 20, resumenY, { align: "right" }); resumenY += 4.5; }
     doc.setFont("helvetica", "bold");
     doc.setFontSize(13);
-    doc.text(`TOTAL  $${r.total.toFixed(2)}`, 190, y + altoResumen - 6, { align: "right" });
+    doc.text(`TOTAL  $${r.total.toFixed(2)}`, anchoPagina - 20, y + altoResumen - 6, { align: "right" });
 
     y += altoResumen + 7;
     doc.setFont("helvetica", "bold");
@@ -1388,8 +1409,8 @@ document.getElementById("btn-pdf").addEventListener("click", async () => {
       doc.setFontSize(8);
       doc.setFont("helvetica", "normal");
       doc.setTextColor(125, 125, 125);
-      doc.text("BYE BYE Indumentaria", 12, 290);
-      doc.text(`Página ${pagina} de ${totalPaginas}`, 198, 290, { align: "right" });
+      doc.text("BYE BYE Indumentaria", margen, altoPagina - 7);
+      doc.text(`Página ${pagina} de ${totalPaginas}`, bordeDerecho, altoPagina - 7, { align: "right" });
     }
     doc.setTextColor(0);
 
