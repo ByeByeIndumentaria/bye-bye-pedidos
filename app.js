@@ -12,6 +12,13 @@ function quitarAcentos(t) {
 function norm(t) {
   return quitarAcentos(String(t || "")).toLowerCase().trim();
 }
+function normCodigo(t) {
+  return quitarAcentos(String(t || ""))
+    .toUpperCase()
+    .replace(/[‐‑‒–—−]/g, "-")
+    .replace(/\s+/g, "")
+    .trim();
+}
 function escaparHTML(t) {
   return String(t || "")
     .replaceAll("&", "&amp;")
@@ -336,8 +343,9 @@ function construirItems() {
       : [];
     let codigo = p.codigo || (matches.matches[String(p.id)] || null);
     if (codigo) {
-      codigosCatalogo.add(codigo);
-      articulosUsados.add(`${codigo}|${norm(p.nombre)}`);
+      const codigoClave = normCodigo(codigo);
+      codigosCatalogo.add(codigoClave);
+      articulosUsados.add(`${codigoClave}|${norm(p.nombre)}`);
     }
     const filasInventario = filasStockProducto(p.id);
     const enStock = inventarioProductos.has(p.id)
@@ -379,26 +387,17 @@ function construirItems() {
   });
 
   // Artículos de precio que no corresponden a un producto del catálogo.
-  // Se deduplican por código + nombre (no sólo por código), porque algunos
-  // códigos se usan para dos prendas distintas, como Tonara/Tonara Hood.
+  // La lista de precios no puede crear una ficha vacía si el producto real
+  // ya existe: fotos, colores y curvas siempre salen del catálogo.
   const todosLosArticulos = {};
-  const nombresPorCodigo = {};
-  PRECIOS_BASE.forEach(art => {
-    if (!nombresPorCodigo[art.codigo]) nombresPorCodigo[art.codigo] = new Set();
-    nombresPorCodigo[art.codigo].add(norm(art.nombre));
-  });
-  PRECIOS_BASE.forEach(art => { todosLosArticulos[`${art.codigo}|${norm(art.nombre)}`] = art; });
+  PRECIOS_BASE.forEach(art => { todosLosArticulos[`${normCodigo(art.codigo)}|${norm(art.nombre)}`] = art; });
   Object.values(preciosImportados).forEach(art => {
-    if (art && art.codigo) todosLosArticulos[`${art.codigo}|${norm(art.nombre)}`] = art;
+    if (art && art.codigo) todosLosArticulos[`${normCodigo(art.codigo)}|${norm(art.nombre)}`] = art;
   });
   Object.entries(todosLosArticulos).forEach(([claveArticulo, art]) => {
     if (articulosUsados.has(claveArticulo)) return;
     const codigo = art.codigo;
-    // Si el código ya está en el catálogo y la lista sólo tiene un nombre
-    // para ese código, se trata de la misma prenda con una redacción distinta.
-    // Sólo agregamos una opción adicional cuando la lista confirma que el
-    // código se comparte entre prendas diferentes.
-    if (codigosCatalogo.has(codigo) && (nombresPorCodigo[codigo]?.size || 0) <= 1) return;
+    if (codigosCatalogo.has(normCodigo(codigo))) return;
     const precio = art.precio;
     const origen = "importado";
     items.push({
@@ -1219,14 +1218,15 @@ document.getElementById("btn-pdf").addEventListener("click", async () => {
     const fotos = [];
     for (const item of pedidoItems) fotos.push(await primeraFotoDisponible(item.imagenes));
     const { jsPDF } = window.jspdf;
-    // A4 horizontal permite conservar fotos grandes y separar los datos en
-    // columnas legibles, aun cuando el pedido tenga descripciones y colores largos.
-    const doc = new jsPDF({ orientation: "landscape", unit: "mm", format: "a4" });
+    // A4 vertical, con columnas compactas y una columna amplia para la prenda.
+    const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
     const anchoPagina = doc.internal.pageSize.getWidth();
     const altoPagina = doc.internal.pageSize.getHeight();
     const margen = 12;
     const anchoContenido = anchoPagina - margen * 2;
     const bordeDerecho = anchoPagina - margen;
+    const xTelefono = margen + anchoContenido * 0.45;
+    const xEstado = margen + anchoContenido * 0.77;
     doc.setProperties({
       title: `Pedido ${numero || "-"} - ${cliente}`,
       author: "BYE BYE Indumentaria",
@@ -1258,15 +1258,15 @@ document.getElementById("btn-pdf").addEventListener("click", async () => {
     doc.setFontSize(7.5);
     doc.setTextColor(105, 105, 105);
     doc.text("CLIENTE", 17, 48);
-    doc.text("TELÉFONO", 145, 48);
-    doc.text("ESTADO", 238, 48);
+    doc.text("TELÉFONO", xTelefono, 48);
+    doc.text("ESTADO", xEstado, 48);
     doc.setFontSize(9.5);
     doc.setTextColor(25, 25, 25);
     doc.text(cliente, 17, 55);
     doc.setFont("helvetica", "normal");
     doc.setFontSize(8.5);
-    doc.text(telefono || "-", 145, 55);
-    doc.text(estadoPedido, 238, 55);
+    doc.text(telefono || "-", xTelefono, 55);
+    doc.text(estadoPedido, xEstado, 55);
     doc.setFontSize(7.5);
     doc.setTextColor(95, 95, 95);
     doc.text(`Entrega / transporte: ${transporte || "-"}`, 17, 60);
@@ -1289,19 +1289,19 @@ document.getElementById("btn-pdf").addEventListener("click", async () => {
       theme: "grid",
       showHead: "everyPage",
       rowPageBreak: "avoid",
-      styles: { font: "helvetica", fontSize: 8, cellPadding: 2, valign: "middle", overflow: "linebreak", textColor: [55, 55, 55], lineColor: [222, 222, 218], lineWidth: 0.12, minCellHeight: 50 },
-      headStyles: { fillColor: [22, 22, 22], textColor: [255, 255, 255], fontStyle: "bold", fontSize: 7, minCellHeight: 9, lineWidth: 0 },
+      styles: { font: "helvetica", fontSize: 7, cellPadding: 1.5, valign: "middle", overflow: "linebreak", textColor: [55, 55, 55], lineColor: [222, 222, 218], lineWidth: 0.12, minCellHeight: 50 },
+      headStyles: { fillColor: [22, 22, 22], textColor: [255, 255, 255], fontStyle: "bold", fontSize: 5.8, minCellHeight: 9, lineWidth: 0 },
       alternateRowStyles: { fillColor: [249, 249, 247] },
       columnStyles: {
-        0: { cellWidth: 52 },
-        1: { cellWidth: 20, fontStyle: "bold" },
-        2: { cellWidth: 52 },
-        3: { cellWidth: 40 },
-        4: { cellWidth: 28, halign: "center" },
-        5: { cellWidth: 14, halign: "center", fontStyle: "bold" },
-        6: { cellWidth: 14, halign: "center" },
-        7: { cellWidth: 23, halign: "right" },
-        8: { cellWidth: 30, halign: "right", fontStyle: "bold" }
+        0: { cellWidth: 45 },
+        1: { cellWidth: 18, fontStyle: "bold" },
+        2: { cellWidth: 34 },
+        3: { cellWidth: 27 },
+        4: { cellWidth: 20, halign: "center" },
+        5: { cellWidth: 9, halign: "center", fontStyle: "bold" },
+        6: { cellWidth: 9, halign: "center" },
+        7: { cellWidth: 12, halign: "right" },
+        8: { cellWidth: 12, halign: "right", fontStyle: "bold" }
       },
       didParseCell(data) {
         if (data.section === "body" && data.column.index === 2) data.cell.text = [""];
@@ -1319,7 +1319,7 @@ document.getElementById("btn-pdf").addEventListener("click", async () => {
           }
           try {
             const props = doc.getImageProperties(foto);
-            const maxAncho = 48;
+            const maxAncho = 41;
             const maxAlto = 46;
             const escala = Math.min(maxAncho / props.width, maxAlto / props.height);
             const ancho = props.width * escala;
